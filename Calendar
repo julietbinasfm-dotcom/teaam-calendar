@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Service Team Calendar</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/fullcalendar@6.1.15/index.global.min.js"></script>
+</head>
+<body class="bg-slate-50 text-slate-800 p-4 md:p-6">
+  <div class="max-w-6xl mx-auto space-y-6">
+    <!-- Header -->
+    <header class="flex justify-between items-center bg-white p-4 rounded-xl border border-slate-200">
+      <h1 class="text-xl font-bold text-slate-900">Service Team Calendar</h1>
+      <button id="authBtn" class="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg text-sm font-medium transition">Sign In</button>
+    </header>
+
+    <!-- Main Section (Visible post-authentication) -->
+    <main id="dashboard" class="hidden grid md:grid-cols-4 gap-6">
+      <aside class="space-y-4">
+        <div class="bg-white p-4 rounded-xl border border-slate-200">
+          <p class="text-xs uppercase text-slate-400 font-semibold">Account Profile</p>
+          <h2 id="userName" class="text-lg font-semibold text-slate-800">...</h2>
+          <span id="userRole" class="inline-block mt-2 px-2.5 py-0.5 text-xs font-semibold rounded bg-indigo-50 text-indigo-700">Team Member</span>
+        </div>
+        <div class="bg-white p-4 rounded-xl border border-slate-200">
+          <h3 class="font-semibold text-sm mb-1 text-slate-900">Calendar Actions</h3>
+          <p class="text-xs text-slate-500">Select any date or range directly on the calendar grid to add a new event dynamically.</p>
+        </div>
+      </aside>
+
+      <!-- Calendar Container -->
+      <section class="md:col-span-3 bg-white p-4 rounded-xl border border-slate-200">
+        <div id="calendar"></div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
+    import { getAuth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
+    import { getFirestore, doc, setDoc, getDoc, collection, addDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+
+    const app = initializeApp({ projectId: "service-team-calendar", authDomain: "service-team-calendar.firebaseapp.com" });
+    const auth = getAuth(app);
+    const db = getFirestore(app);
+    const provider = new GoogleAuthProvider();
+
+    const authBtn = document.getElementById('authBtn');
+    const dashboard = document.getElementById('dashboard');
+    let calendar;
+
+    // Initialize FullCalendar when the authenticated session starts
+    const initCalendar = () => {
+      calendar = new FullCalendar.Calendar(document.getElementById('calendar'), {
+        initialView: 'dayGridMonth',
+        headerToolbar: { left: 'prev,next today', center: 'title', right: 'dayGridMonth,timeGridWeek' },
+        selectable: true,
+        select: async (info) => {
+          const title = prompt("Add Event Title:");
+          if (title) {
+            await addDoc(collection(db, "events"), {
+              title,
+              start: info.startStr,
+              end: info.endStr,
+              createdBy: auth.currentUser.uid,
+              createdByName: auth.currentUser.displayName,
+              type: 'Event',
+              createdAt: new Date()
+            });
+          }
+          calendar.unselect();
+        }
+      });
+      calendar.render();
+    };
+
+    authBtn.onclick = () => auth.currentUser ? signOut(auth) : signInWithPopup(auth, provider);
+
+    onAuthStateChanged(auth, async (user) => {
+      if (user) {
+        authBtn.innerText = 'Sign Out';
+        dashboard.classList.remove('hidden');
+        document.getElementById('userName').innerText = user.displayName;
+        if (!calendar) initCalendar();
+
+        // Create user document if it does not exist
+        const userRef = doc(db, "users", user.uid);
+        const userSnap = await getDoc(userRef);
+        let role = 'Team Member';
+        if (!userSnap.exists()) {
+          await setDoc(userRef, { name: user.displayName, email: user.email, role });
+        } else {
+          role = userSnap.data().role;
+        }
+        document.getElementById('userRole').innerText = role;
+
+        // Real-time listener for events (with simple custom color coding)
+        onSnapshot(collection(db, "events"), (snap) => {
+          const events = [];
+          snap.forEach(doc => {
+            const data = doc.data();
+            events.push({
+              id: doc.id,
+              title: `${data.createdByName}: ${data.title}`,
+              start: data.start,
+              end: data.end,
+              backgroundColor: data.type === 'Leave' ? '#f59e0b' : '#4f46e5',
+              borderColor: 'transparent'
+            });
+          });
+          const source = calendar.getEventSources()[0];
+          if (source) source.remove();
+          calendar.addEventSource(events);
+        });
+      } else {
+        authBtn.innerText = 'Sign In';
+        dashboard.classList.add('hidden');
+      }
+    });
+  </script>
+</body>
+</html>
