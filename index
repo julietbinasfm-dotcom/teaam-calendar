@@ -1,0 +1,664 @@
+/**
+ * Service Team calendar: Google Apps Script back end.
+ * Existing records are stored in Script Properties; see the storage note below.
+ *
+ * SETUP
+ * 1. Deploy this web app to execute as its owner. That account is the permanent owner/admin.
+ * 2. Deploy > New deployment > Web app:
+ *      Execute as:      Me (the script owner)
+ *      Who has access:  Anyone with a Google account
+ * 3. Open the web app link, go to Settings > "Access and roles", and add each teammate's
+ *    Google email with the appropriate role. Only people on that list can open the calendar.
+ * 4. To publish events to Google Calendar, share one team calendar with editors, then go to
+ *    Settings, enter its Calendar ID, and save. The script owner needs edit access to that calendar.
+ *
+ * The supplied deployment already stores records in Script Properties (about 500 KB total);
+ * this update preserves that store so existing records remain available. For larger teams or
+ * substantial history, migrate the records to Firestore or a spreadsheet-backed database.
+ */
+const P = PropertiesService.getScriptProperties();
+const CACHE = CacheService.getScriptCache();
+
+function doGet() {
+  return HtmlService.createTemplateFromFile('Index').evaluate()
+    .setTitle('Service Team')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1, viewport-fit=cover')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+function include(filename) {
+  return HtmlService.createHtmlOutputFromFile(filename).getContent();
+}
+
+function who_() {
+  const email = String(Session.getActiveUser().getEmail() || '').toLowerCase();
+  if (!email) throw new Error('not_granted: Google could not verify your account. Sign in with an authorized Google account and ask the owner to check the web app deployment settings.');
+  const owner = String(ScriptApp.getEffectiveUser().getEmail() || '').toLowerCase();
+  if (!owner) throw new Error('not_granted: deploy the web app to execute as its owner');
+  const isOwner = email === owner;
+  let role = isOwner ? 'admin' : CACHE.get('r|' + email);
+  if (!isOwner && role === null) {
+    const v = P.getProperty('d|roles|' + email);
+    role = 'none';
+    if (v) {
+      try {
+        const saved = JSON.parse(v).role;
+        role = ['admin', 'manager', 'viewer', 'member', 'user'].indexOf(saved) >= 0 ?
+          (saved === 'user' ? 'member' : saved) : 'none';
+      } catch (e) {}
+    }
+    CACHE.put('r|' + email, role, 60);
+  }
+  if (!isOwner && role === 'none') throw new Error('not_granted: your email has not been added to this calendar');
+  return { email: email, owner: owner, isOwner: isOwner, role: role, isAdmin: isOwner || role === 'admin' };
+}
+
+function api_me() {
+  const w = who_();
+  return { email: w.email, isAdmin: w.isAdmin, canWrite: w.role !== 'viewer', owner: w.owner, role: w.isOwner ? 'owner' : w.role, url: ScriptApp.getService().getUrl() };
+}
+
+function emailList_(values) {
+  return (Array.isArray(values) ? values : []).map(function (email) {
+    return String(email || '').toLowerCase().trim();
+  }).filter(Boolean);
+}
+
+function canAccessEvent_(event, email) {
+  return String(event && event.createdBy || '').toLowerCase().trim() === email ||
+    emailList_(event && event.assignees).indexOf(email) >= 0;
+}
+
+function publicEvent_(event, owner) {
+  const people = emailList_(event.assignees);
+  if (!people.length) people.push(String(event.createdBy || owner).toLowerCase());
+  const rec = event.rec || {};
+  return {
+    title: 'Busy',
+    category: 'busy',
+    start: event.start,
+    time: event.time || '',
+    endTime: event.endTime || '',
+    allDay: !!event.allDay,
+    assignees: people,
+    priority: 'low',
+    status: 'pending',
+    rec: {
+      freq: rec.freq || 'none',
+      until: rec.until || '',
+      semi: Array.isArray(rec.semi) ? rec.semi.slice(0, 2) : [15, 31],
+      adjust: rec.adjust || 'none'
+    },
+    remind: [],
+    sharedAvailability: 'task'
+  };
+}
+
+function api_sync(clientVer) {
+  const w = who_();
+  const ver = Number(P.getProperty('ver')) || 0;
+  if (clientVer === ver) return { same: true, ver: ver };
+  const all = P.getProperties();
+  const out = {};
+  const rows = {};
+  Object.keys(all).forEach(function (key) {
+    if (key.indexOf('d|') !== 0) return;
+    const parts = key.split('|');
+    const row = { id: parts.slice(2).join('|'), d: all[key] };
+    (rows[parts[1]] = rows[parts[1]] || []).push(row);
+  });
+  if (w.isAdmin) {
+    Object.keys(rows).forEach(function (col) { out[col] = rows[col]; });
+    return { ver: ver, data: out };
+  }
+
+  const add = function (col, id, data) {
+    (out[col] = out[col] || []).push({ id: id, d: typeof data === 'string' ? data : JSON.stringify(data) });
+  };
+  const parseRows = function (col) {
+    return (rows[col] || []).map(function (row) {
+      try { return { id: row.id, d: JSON.parse(row.d), raw: row.d }; } catch (e) { return null; }
+    }).filter(Boolean);
+  };
+  const fullEvents = {}, sharedEvents = {}, people = {};
+  people[w.email] = true;
+  people[w.owner] = true;
+  const usedCategories = {};
+  parseRows('events').forEach(function (row) {
+    const event = row.d;
+    const assignees = emailList_(event.assignees);
+    const full = canAccessEvent_(event, w.email);
+    if (full) {
+      fullEvents[row.id] = true;
+      add('events', row.id, row.raw);
+      if (event.category) usedCategories[event.category] = true;
+      assignees.forEach(function (email) { people[email] = true; });
+      if (event.createdBy) people[String(event.createdBy).toLowerCase()] = true;
+    } else {
+      sharedEvents[row.id] = true;
+      const safe = publicEvent_(event, w.owner);
+      add('events', row.id, safe);
+      safe.assignees.forEach(function (email) { people[email] = true; });
+    }
+  });
+
+  parseRows('overrides').forEach(function (row) {
+    const override = row.d;
+    const seriesId = String(override.seriesId || row.id.split('__')[0]);
+    if (fullEvents[seriesId]) {
+      add('overrides', row.id, row.raw);
+    } else if (sharedEvents[seriesId]) {
+      const fields = {};
+      const source = override.fields || {};
+      ['date', 'time', 'endTime', 'allDay'].forEach(function (key) {
+        if (Object.prototype.hasOwnProperty.call(source, key)) fields[key] = source[key];
+      });
+      add('overrides', row.id, {
+        seriesId: seriesId, orig: override.orig, cancelled: !!override.cancelled,
+        fields: fields, updatedAt: override.updatedAt
+      });
+    }
+  });
+
+  const assignedSteps = {};
+  const clientIds = {};
+  parseRows('workflowSteps').forEach(function (row) {
+    if (String(row.d.assignee || '').toLowerCase() !== w.email) return;
+    assignedSteps[row.d.workflowId] = true;
+    if (row.d.clientId) clientIds[row.d.clientId] = true;
+    add('workflowSteps', row.id, row.raw);
+  });
+  const visibleWorkflows = {};
+  parseRows('workflows').forEach(function (row) {
+    if (!assignedSteps[row.id]) return;
+    visibleWorkflows[row.id] = true;
+    if (row.d.clientId) clientIds[row.d.clientId] = true;
+    add('workflows', row.id, row.raw);
+  });
+  parseRows('clients').forEach(function (row) {
+    if (clientIds[row.id]) add('clients', row.id, row.raw);
+  });
+
+  parseRows('leaves').forEach(function (row) {
+    const leave = row.d;
+    const uid = String(leave.uid || '').toLowerCase();
+    people[uid] = true;
+    if (uid === w.email) {
+      add('leaves', row.id, row.raw);
+    } else {
+      add('leaves', row.id, {
+        uid: leave.uid, date: leave.date, type: 'shared',
+        sharedAvailability: 'leave'
+      });
+    }
+  });
+  parseRows('roster').forEach(function (row) {
+    if (row.d.uid) people[String(row.d.uid).toLowerCase()] = true;
+    add('roster', row.id, row.raw);
+  });
+  parseRows('confirms').forEach(function (row) { add('confirms', row.id, row.raw); });
+
+  parseRows('names').forEach(function (row) {
+    if (people[String(row.id).toLowerCase()]) add('names', row.id, row.raw);
+  });
+  parseRows('roles').forEach(function (row) {
+    if (String(row.id).toLowerCase() === w.email) add('roles', row.id, row.raw);
+  });
+  parseRows('cats').forEach(function (row) {
+    if (row.d.kind === 'leave' || row.d.owner === w.email || usedCategories[row.id]) add('cats', row.id, row.raw);
+  });
+  parseRows('settings').forEach(function (row) {
+    if (row.id !== 'general') return;
+    const settings = Object.assign({}, row.d);
+    delete settings.calendarId;
+    add('settings', row.id, settings);
+  });
+  parseRows('dashboardLayouts').forEach(function (row) {
+    if (String(row.id).toLowerCase() === w.email) add('dashboardLayouts', row.id, row.raw);
+  });
+  parseRows('activity').forEach(function (row) {
+    const item = row.d;
+    const notified = emailList_(item.notify).indexOf(w.email) >= 0;
+    if (item.by === w.email) {
+      add('activity', row.id, row.raw);
+    } else if (notified) {
+      if (fullEvents[item.eventId]) add('activity', row.id, row.raw);
+      else add('activity', row.id, {
+        at: item.at, by: item.by, type: item.type, eventId: '',
+        text: 'updated shared availability', notify: [w.email]
+      });
+    }
+  });
+  return { ver: ver, data: out };
+}
+
+function guard_(w, col, id) {
+  const allowed = ['events', 'overrides', 'roles', 'names', 'leaves', 'roster', 'settings', 'cats', 'confirms', 'activity', 'clients', 'workflows', 'workflowSteps', 'dashboardLayouts'];
+  if (allowed.indexOf(col) < 0) throw new Error('Invalid collection.');
+  if (w.role === 'viewer' && col !== 'dashboardLayouts') throw new Error('not_granted: viewer access is read-only');
+  if (['roles', 'roster', 'settings', 'clients', 'workflows'].indexOf(col) >= 0 && !w.isAdmin) {
+    throw new Error('not_granted: only an administrator can change this');
+  }
+  if (col === 'dashboardLayouts' && !w.isAdmin && String(id).toLowerCase() !== w.email) {
+    throw new Error('not_granted: you can only change your own dashboard layout');
+  }
+  if (col === 'cats' && !w.isAdmin) {
+    const saved = P.getProperty('d|cats|' + id);
+    let category = {};
+    try { category = JSON.parse(saved || '{}'); } catch (e) {}
+    if (!category.custom || String(category.owner || '').toLowerCase() !== w.email) {
+      throw new Error('not_granted: you can only change your own categories');
+    }
+  }
+  if (col === 'names' && !w.isAdmin && String(id).toLowerCase() !== w.email) throw new Error('not_granted: you can only edit your own name');
+  if (col === 'leaves' && !w.isAdmin && String(id).indexOf(w.email + '_') !== 0) throw new Error('not_granted: you can only change your own leave entries');
+}
+
+function guardEventWrite_(w, col, id, data, merge) {
+  if (w.isAdmin) return;
+  const existing = P.getProperty('d|' + col + '|' + id);
+  if (!existing) {
+    if (col === 'events') {
+      const assigned = data.assignees || [];
+      if (assigned.some(function (email) { return String(email).toLowerCase() !== w.email; })) {
+        throw new Error('not_granted: team members can only assign new events to themselves');
+      }
+      return;
+    }
+    if (col !== 'overrides') throw new Error('not_granted: team members can only edit events assigned to them');
+    const masterId = data.seriesId;
+    if (!masterId) throw new Error('Invalid recurring event override.');
+    const master = JSON.parse(P.getProperty('d|events|' + masterId) || '{}');
+    if (String(master.createdBy || '').toLowerCase() !== w.email) {
+    throw new Error('not_granted: team members can only edit events they created');
+    }
+    return;
+  }
+  const current = JSON.parse(existing);
+  const seriesId = col === 'overrides' ? (current.seriesId || data.seriesId) : '';
+  const existingEvent = col === 'overrides' ?
+    JSON.parse(P.getProperty('d|events|' + seriesId) || '{}') : current;
+  if (String(existingEvent.createdBy || '').toLowerCase() !== w.email) {
+    throw new Error('not_granted: team members can only edit events they created');
+  }
+  const proposed = col === 'events' ? (merge ? Object.assign({}, current, data) : data) :
+    (data.fields || {});
+  const proposedAssignees = proposed.assignees;
+  if (Array.isArray(proposedAssignees) && emailList_(proposedAssignees).some(function (email) { return email !== w.email; })) {
+    throw new Error('not_granted: only an administrator can assign tasks to other people');
+  }
+}
+
+function bump_() { P.setProperty('ver', String((Number(P.getProperty('ver')) || 0) + 1)); }
+
+function api_set(col, id, json, merge) {
+  const w = who_();
+  guard_(w, col, id);
+  col = String(col); id = String(id);
+  if (col.indexOf('|') >= 0 || !id || id.indexOf('|') >= 0) throw new Error('Invalid entry.');
+  let data = JSON.parse(json);
+  if (col === 'workflowSteps' && !w.isAdmin) {
+    const key = 'd|workflowSteps|' + id;
+    if (!merge || !P.getProperty(key)) throw new Error('not_granted: only an administrator can add or edit workflow steps');
+    const fields = Object.keys(data);
+    if (fields.some(function (field) { return ['status', 'updatedAt', 'updatedBy'].indexOf(field) < 0; })) {
+      throw new Error('not_granted: team members can only update workflow step status');
+    }
+    if (fields.indexOf('status') >= 0 && ['not_started', 'inprogress', 'review', 'approval', 'completed'].indexOf(data.status) < 0) {
+      throw new Error('Invalid workflow status.');
+    }
+    const step = JSON.parse(P.getProperty(key));
+    if (String(step.assignee || '').toLowerCase() !== w.email) {
+      throw new Error('not_granted: team members can only update steps assigned to them');
+    }
+  }
+  if (col === 'events' || col === 'overrides') guardEventWrite_(w, col, id, data, !!merge);
+  if (col === 'roles') {
+    id = id.toLowerCase();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(id)) throw new Error('Enter a valid email address.');
+    const role = ['admin', 'manager', 'member', 'viewer'].indexOf(data.role) >= 0 ? data.role :
+      (data.role === 'user' ? 'member' : '');
+    if (!role) throw new Error('Choose a valid role.');
+    data = { role: role, name: String(data.name || '').slice(0, 60), by: w.email, at: Date.now() };
+  }
+  if (col === 'cats') {
+    let saved = {};
+    try { saved = JSON.parse(P.getProperty('d|cats|' + id) || '{}'); } catch (e) {}
+    data = Object.assign({}, saved, data);
+    const name = String(data.name || '').trim().slice(0, 60);
+    const color = String(data.c || '');
+    const kind = ['task', 'payroll', 'meeting', 'holiday', 'leave'].indexOf(data.kind) >= 0 ? data.kind : 'task';
+    if (!name) throw new Error('Enter a category name.');
+    if (!/^#[0-9a-fA-F]{6}$/.test(color)) throw new Error('Choose a valid category color.');
+    if (kind === 'leave' && !String(data.leaveCode || '').trim()) throw new Error('Enter a short code for this leave type.');
+    data.name = name;
+    data.c = color;
+    data.kind = w.isAdmin ? kind : 'task';
+    if (data.kind === 'leave') data.leaveCode = String(data.leaveCode || '').trim().slice(0, 8).toUpperCase();
+    else delete data.leaveCode;
+  }
+  if (col === 'cats' && !w.isAdmin) {
+    const saved = JSON.parse(P.getProperty('d|cats|' + id) || '{}');
+    data = Object.assign({}, saved, data, { owner: w.email, custom: true, kind: 'task' });
+  }
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const key = 'd|' + col + '|' + id;
+    if (merge) {
+      let cur = {};
+      try { cur = JSON.parse(P.getProperty(key) || '{}'); } catch (e) {}
+      data = Object.assign(cur, data);
+    }
+    if (col === 'leaves') {
+      const parts = id.match(/^(.+)_(\d{4}-\d{2}-\d{2})$/);
+      if (!parts || !/^\d{4}-\d{2}-\d{2}$/.test(String(data.date || '')) ||
+          String(data.date) !== parts[2] || String(data.uid || '').toLowerCase() !== parts[1].toLowerCase()) {
+        throw new Error('Leave entry has an invalid person or date.');
+      }
+      const date = new Date(parts[2] + 'T00:00:00Z');
+      if (isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== parts[2]) throw new Error('Choose a valid leave date.');
+      const all = P.getProperties();
+      const conflict = Object.keys(all).some(function (key) {
+        if (key.indexOf('d|leaves|') !== 0 || key === 'd|leaves|' + id) return false;
+        try {
+          const item = JSON.parse(all[key]);
+          return String(item.uid || '').toLowerCase() === parts[1].toLowerCase() && item.date === parts[2];
+        } catch (e) { return false; }
+      });
+      if (conflict) throw new Error('This person already has leave or OB recorded on that date.');
+      data.half = ['am', 'pm'].indexOf(String(data.half || '').toLowerCase()) >= 0 ?
+        String(data.half).toLowerCase() : 'full';
+      data.note = String(data.note || '').slice(0, 240);
+    }
+    if (col === 'events' && !w.isAdmin) {
+      const current = P.getProperty(key);
+      if (current) {
+        const savedEvent = JSON.parse(current);
+        data.createdBy = savedEvent.createdBy || w.email;
+        data.createdAt = savedEvent.createdAt || data.createdAt || Date.now();
+      } else {
+        data.createdBy = w.email;
+      }
+    }
+    if (col === 'dashboardLayouts') {
+      const allowedCards = ['who', 'entry', 'deadlines', 'scheduled', 'roster'];
+      const layout = Array.isArray(data.layout) ? data.layout.filter(function (item, index, list) {
+        return allowedCards.indexOf(item) >= 0 && list.indexOf(item) === index;
+      }) : [];
+      data = { layout: layout, updatedAt: Date.now() };
+    }
+    const out = JSON.stringify(data);
+    if (out.length > 8500) throw new Error('This entry is too large to save. Shorten the description.');
+    P.setProperty(key, out);
+    if (col === 'roles') CACHE.remove('r|' + id);
+    bump_();
+  } finally { lock.releaseLock(); }
+  return true;
+}
+
+function api_delete(col, id) {
+  const w = who_();
+  if (String(col) === 'workflowSteps' && !w.isAdmin) throw new Error('not_granted: only an administrator can remove workflow steps');
+  guard_(w, col, id);
+  col = String(col); id = String(id);
+  if (col === 'roles') id = id.toLowerCase();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    if (col === 'cats') {
+      const all = P.getProperties();
+      const inUse = Object.keys(all).some(function (key) {
+        if (key.indexOf('d|events|') !== 0 && key.indexOf('d|overrides|') !== 0 && key.indexOf('d|leaves|') !== 0) return false;
+        const row = JSON.parse(all[key]);
+        return row.category === id || (row.fields && row.fields.category === id) || row.type === id;
+      });
+      if (inUse) throw new Error('This category is in use. Reassign or remove its records before deleting it.');
+    }
+    if (col === 'events' || col === 'overrides') {
+      const saved = P.getProperty('d|' + col + '|' + id);
+      if (saved) guardEventWrite_(w, col, id, JSON.parse(saved), false);
+    }
+
+    if (col === 'events') {
+      const saved = P.getProperty('d|events|' + id);
+      if (saved) {
+        const event = JSON.parse(saved);
+        const cfg = JSON.parse(P.getProperty('d|settings|general') || '{}');
+        if (event.calendarEventId && cfg.calendarId) {
+          const calendar = CalendarApp.getCalendarById(cfg.calendarId);
+          if (!calendar) throw new Error('Google Calendar was not found or is not shared with your account.');
+          removeCalendarEvent_(calendar, event.calendarEventId);
+        }
+      }
+    }
+    P.deleteProperty('d|' + col + '|' + id);
+    if (col === 'roles') CACHE.remove('r|' + id);
+    bump_();
+  } finally { lock.releaseLock(); }
+  return true;
+}
+
+function api_createPersonalCategory(name, color) {
+  const w = who_();
+  if (w.role === 'viewer') throw new Error('not_granted: viewer access is read-only');
+  if (w.isAdmin) throw new Error('Administrators should use the shared category controls.');
+  name = String(name || '').trim().slice(0, 60);
+  color = String(color || '');
+  if (!name) throw new Error('Enter a category name.');
+  if (!/^#[0-9a-fA-F]{6}$/.test(color)) throw new Error('Choose a valid category color.');
+  const id = 'u_' + Utilities.getUuid();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    P.setProperty('d|cats|' + id, JSON.stringify({
+      custom: true, owner: w.email, name: name, c: color, kind: 'task', at: Date.now()
+    }));
+    bump_();
+  } finally { lock.releaseLock(); }
+  return id;
+}
+
+function dateValue_(date, time) {
+  const p = String(date || '').split('-').map(Number);
+  const t = String(time || '00:00').split(':').map(Number);
+  if (p.length !== 3 || !p[0] || !p[1] || !p[2]) throw new Error('Event has an invalid date.');
+  return new Date(p[0], p[1] - 1, p[2], t[0] || 0, t[1] || 0);
+}
+
+function removeCalendarEvent_(calendar, id) {
+  const event = calendar.getEventById(id);
+  if (event) { event.deleteEvent(); return; }
+  const series = calendar.getEventSeriesById(id);
+  if (series) series.deleteEventSeries();
+}
+
+function calendarRecurrence_(event) {
+  const freq = event.rec && event.rec.freq;
+  const recurrence = CalendarApp.newRecurrence();
+  let rule;
+  if (freq === 'daily') rule = recurrence.addDailyRule();
+  else if (freq === 'weekly') rule = recurrence.addWeeklyRule();
+  else if (freq === 'biweekly') rule = recurrence.addWeeklyRule().interval(2);
+  else if (freq === 'monthly') rule = recurrence.addMonthlyRule();
+  else if (freq === 'quarterly') rule = recurrence.addMonthlyRule().interval(3);
+  else if (freq === 'annual') rule = recurrence.addYearlyRule();
+  else throw new Error('This recurrence is not supported by Google Calendar: ' + freq);
+  if (event.rec.until) rule.until(dateValue_(event.rec.until));
+  return recurrence;
+}
+
+function calendarSignature_(event) {
+  return JSON.stringify({
+    title: event.title, start: event.start, time: event.time, endTime: event.endTime,
+    allDay: !!event.allDay, description: event.description, client: event.client,
+    deadline: event.deadline, assignees: event.assignees || [], priority: event.priority,
+    category: event.category, rec: event.rec || {}
+  });
+}
+
+function updateCalendarEvent_(calendar, event, existing) {
+  const start = dateValue_(event.start, event.time);
+  const end = event.allDay ? start : dateValue_(event.start, event.endTime || event.time || '23:59');
+  const details = [event.description || '', event.client ? 'Client: ' + event.client : '',
+    event.deadline ? 'Deadline: ' + event.deadline : '', event.priority ? 'Priority: ' + event.priority : '',
+    (event.assignees || []).length ? 'Assigned: ' + event.assignees.join(', ') : ''].filter(Boolean).join('\n\n');
+  const options = { description: details };
+  if (event.rec && event.rec.freq && event.rec.freq !== 'none') {
+    const recurrence = calendarRecurrence_(event);
+    if (event.allDay) return calendar.createAllDayEventSeries(event.title, start, recurrence, options);
+    return calendar.createEventSeries(event.title, start, end, recurrence, options);
+  }
+  if (existing) {
+    existing.setTitle(event.title);
+    existing.setDescription(options.description);
+    if (event.allDay) existing.setAllDayDate(start);
+    else existing.setTime(start, end);
+    return existing;
+  }
+  if (event.allDay) return calendar.createAllDayEvent(event.title, start, options);
+  return calendar.createEvent(event.title, start, end, options);
+}
+
+function api_syncCalendar(force) {
+  const w = who_();
+  if (w.role === 'viewer') throw new Error('not_granted: viewer access is read-only');
+  const cfg = JSON.parse(P.getProperty('d|settings|general') || '{}');
+  if (!cfg.calendarId) return { configured: false, synced: 0, failed: [] };
+  const calendar = CalendarApp.getCalendarById(String(cfg.calendarId).trim());
+  if (!calendar) throw new Error('Google Calendar was not found or is not shared with your account.');
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  const result = { configured: true, synced: 0, failed: [] };
+  let changed = false;
+  try {
+    const all = P.getProperties();
+    Object.keys(all).filter(function (key) { return key.indexOf('d|events|') === 0; }).forEach(function (key) {
+      const id = key.slice('d|events|'.length);
+      try {
+        const event = JSON.parse(all[key]);
+        if (!w.isAdmin && !canAccessEvent_(event, w.email)) return;
+        const signature = calendarSignature_(event);
+        if (!force && event.calendarEventId && event.calendarSignature === signature) return;
+        const recurring = event.rec && event.rec.freq && event.rec.freq !== 'none';
+        let existing = null;
+        if (event.calendarEventId) {
+          if (recurring) {
+            const series = calendar.getEventSeriesById(event.calendarEventId);
+            if (series) series.deleteEventSeries();
+            else {
+              const prior = calendar.getEventById(event.calendarEventId);
+              if (prior) prior.deleteEvent();
+            }
+          } else {
+            existing = calendar.getEventById(event.calendarEventId);
+            if (!existing) {
+              const series = calendar.getEventSeriesById(event.calendarEventId);
+              if (series) series.deleteEventSeries();
+            }
+          }
+        }
+        const synced = updateCalendarEvent_(calendar, event, existing);
+        event.calendarEventId = synced.getId();
+        event.calendarSignature = signature;
+        P.setProperty(key, JSON.stringify(event));
+        result.synced++;
+        changed = true;
+      } catch (err) {
+        result.failed.push({ id: id, message: err && err.message ? err.message : String(err) });
+      }
+    });
+    if (changed) bump_();
+  } finally { lock.releaseLock(); }
+  return result;
+}
+
+// People on the access list, for the roster search box.
+function api_search(q) {
+  const w = who_();
+  if (!w.isAdmin) return [w.email];
+  const t = String(q || '').toLowerCase();
+  const set = {};
+  set[w.owner] = 1;
+  P.getKeys().forEach(function (k) { if (k.indexOf('d|roles|') === 0) set[k.slice(8)] = 1; });
+  return Object.keys(set).filter(function (e) { return e && e.indexOf(t) >= 0; }).slice(0, 20);
+}
+
+function api_readWorkflowSheet(url, sheetName) {
+  const w = who_();
+  if (!w.isAdmin) throw new Error('not_granted: only an administrator can import workflows');
+  const source = String(url || '').trim();
+  const match = source.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/) ||
+    source.match(/^([a-zA-Z0-9_-]{20,})$/);
+  if (!match) throw new Error('Enter a Google Sheets URL or spreadsheet ID.');
+  const book = SpreadsheetApp.openById(match[1]);
+  const tab = String(sheetName || '').trim();
+  let sheet = tab ? book.getSheetByName(tab) : null;
+  if (tab && !sheet) throw new Error('That tab was not found in the Google Sheet.');
+  if (!sheet) {
+    const gid = source.match(/[?#&]gid=(\d+)/);
+    sheet = gid ? book.getSheets().find(function (item) { return item.getSheetId() === Number(gid[1]); }) :
+      book.getSheets()[0];
+  }
+  if (!sheet) throw new Error('The Google Sheet does not contain a worksheet.');
+  const rows = sheet.getLastRow(), cols = sheet.getLastColumn();
+  if (rows > 2000 || cols > 20) throw new Error('The selected tab is too large to import (maximum 2,000 rows and 20 columns).');
+  return {
+    rows: rows && cols ? sheet.getRange(1, 1, rows, cols).getDisplayValues() : [],
+    spreadsheetName: book.getName(),
+    sheetName: sheet.getName()
+  };
+}
+
+function api_importWorkflow(clientId, json) {
+  const w = who_();
+  if (!w.isAdmin) throw new Error('not_granted: only an administrator can import workflows');
+  clientId = String(clientId || '');
+  if (!clientId || clientId.indexOf('|') >= 0) throw new Error('Select a client before importing a workflow.');
+  const payload = JSON.parse(json);
+  const name = String(payload.name || '').trim().slice(0, 100);
+  const description = String(payload.description || '').trim().slice(0, 2000);
+  const steps = payload.steps;
+  if (!name) throw new Error('A workflow name is required.');
+  if (!Array.isArray(steps) || !steps.length) throw new Error('The import does not contain any workflow steps.');
+  if (steps.length > 500) throw new Error('A workflow can contain up to 500 imported steps.');
+  const workflowId = Utilities.getUuid();
+  const now = Date.now();
+  const workflow = {
+    id: workflowId, clientId: clientId, name: name, description: description,
+    importedFrom: String(payload.importedFrom || '').slice(0, 300),
+    createdAt: now, updatedAt: now
+  };
+  const properties = {};
+  properties['d|workflows|' + workflowId] = JSON.stringify(workflow);
+  steps.forEach(function (source, index) {
+    const title = String(source && source.title || '').trim().slice(0, 120);
+    if (!title) throw new Error('Imported step ' + (index + 1) + ' has no instruction.');
+    const id = Utilities.getUuid();
+    const applicability = Array.isArray(source.applicability) ? source.applicability.map(function (item) {
+      return String(item || '').trim().slice(0, 40);
+    }).filter(Boolean).slice(0, 10) : [];
+    const step = {
+      id: id, workflowId: workflowId, clientId: clientId, title: title,
+      section: String(source.section || '').trim().slice(0, 120),
+      ref: String(source.ref || '').trim().slice(0, 30),
+      applicability: applicability,
+      notes: String(source.notes || '').trim().slice(0, 1000),
+      status: 'not_started', assignee: '', dueDate: '', recurrence: 'none',
+      position: index, imported: true, updatedAt: now, updatedBy: w.email
+    };
+    properties['d|workflowSteps|' + id] = JSON.stringify(step);
+  });
+  Object.keys(properties).forEach(function (key) {
+    if (properties[key].length > 8500) throw new Error('An imported entry is too large to save.');
+  });
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    if (!P.getProperty('d|clients|' + clientId)) throw new Error('The selected client no longer exists. Refresh and try again.');
+    P.setProperties(properties, false);
+    bump_();
+  } finally { lock.releaseLock(); }
+  return { workflowId: workflowId, stepCount: steps.length };
+}
